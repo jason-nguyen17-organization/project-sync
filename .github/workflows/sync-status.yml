@@ -1,0 +1,97 @@
+name: Sync project Status and issue status
+
+# Each run makes one pass a minute, then dispatches the next run, so passes
+# continue back to back. GitHub's schedule is unreliable at short intervals;
+# it only restarts the chain if it ever breaks.
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Log planned changes without writing
+        type: boolean
+        default: true
+      iterations:
+        description: Passes in this run, one a minute
+        default: "1"
+      chain:
+        description: Dispatch the next run when this one ends
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync-status
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SNAPSHOT: state/snapshot.json
+      # Writes need the repo variable SYNC_DRY_RUN set to "false". A manual run
+      # can still ask for a dry run, but can't turn writing on by itself.
+      DRY_RUN: ${{ vars.SYNC_DRY_RUN != 'false' || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+      # `secrets` isn't available in `if`, so expose only whether it is set.
+      HAS_TOKEN: ${{ secrets.ADD_TO_PROJECT_PAT != '' }}
+      CHAIN: ${{ github.event_name == 'schedule' || inputs.chain }}
+    steps:
+      # Succeed without a token, so the schedule doesn't email a failure each time.
+      - name: Token missing, sync skipped
+        if: env.HAS_TOKEN != 'true'
+        run: echo "::notice::Secret ADD_TO_PROJECT_PAT is not set. Nothing was synced."
+
+      - if: env.HAS_TOKEN == 'true'
+        uses: actions/checkout@v4
+
+      # The snapshot holds only opaque item IDs and stage names.
+      - if: env.HAS_TOKEN == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: snapshot-${{ github.run_id }}
+          restore-keys: snapshot-
+
+      - name: Sync
+        if: env.HAS_TOKEN == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ADD_TO_PROJECT_PAT }}
+          ORG: jason-nguyen17-organization
+          PROJECTS: "2"
+          ITERATIONS: ${{ inputs.iterations || '5' }}
+          INTERVAL: "60"
+          ADD_PULL_REQUESTS: "true"
+        run: python3 scripts/sync-status.py
+
+      # A dry run must not advance the snapshot, or changes it saw would never
+      # be copied once writing is turned on.
+      - if: always() && env.HAS_TOKEN == 'true' && env.DRY_RUN == 'false' && hashFiles('state/snapshot.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: snapshot-${{ github.run_id }}
+
+      # Runs after the snapshot is saved so the next run starts from it.
+      - name: Dispatch next run
+        if: "!cancelled() && env.HAS_TOKEN == 'true' && env.CHAIN == 'true' && env.DRY_RUN == 'false'"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          # Another run already waiting means the chain continues there.
+          others=$(gh run list -R "$GITHUB_REPOSITORY" -w sync-status.yml --limit 20 \
+            --json databaseId,status \
+            --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID and (.status == \"queued\" or .status == \"pending\" or .status == \"waiting\" or .status == \"requested\"))] | length")
+          if [ "$others" != "0" ]; then
+            echo "A run is already queued; not dispatching another."
+            exit 0
+          fi
+          # Back off after a failure so a persistent error doesn't spin.
+          if [ "$JOB_STATUS" != "success" ]; then sleep 60; fi
+          gh workflow run sync-status.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f dry_run=false -f iterations=5 -f chain=true
