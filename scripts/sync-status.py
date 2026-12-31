@@ -1,79 +1,80 @@
 #!/usr/bin/env python3
-"""Add new issues/PRs to projects, and sync project Status with issue status.
+"""Copy project Status to issue status, add new issues, and keep sprints.
 
 Only the projects listed in PROJECTS are ever read or written; every step
 below ignores the organization's other projects.
 
-Adding: each pass finds issues (and, if enabled, pull requests) created since
-the last pass in the repositories linked to a listed project (a repository's
-Projects tab -> Link a project) and adds them to that project. A new issue
-that already has a status gets the matching board Status, and a pull request
-already merged or closed gets Done, but only while the card is empty or on
-the default "To Do", so a card someone already moved is left alone. A new
-card that is not done and has no sprint goes into the sprint running today.
-Items removed from a board are not re-added, since only newly created ones
-are considered.
+The board is the source of truth. People and agents move cards on it; the
+issue's repository status is only a copy, so a status edited on the issue is
+overwritten by the next pass:
+
+  To Do        -> Todo
+  In Progress  -> In progress
+  Testing      -> In review
+  Chờ bạn      -> Backlog       (waiting for the project owner)
+  Done         -> Done
+
+A card is copied the first time it is seen. An issue closed as "Not planned"
+or "Duplicate" keeps that status while its card is in Done. A card with no
+Status, or in any other column, is left alone, as are archived cards.
+
+Columns: the script changes a card's column in two cases only.
+
+  1. An open issue created since the last pass in a repository linked to the
+     project (a repository's Projects tab -> Link a project), and not on the
+     board, is added in To Do. Items removed from a board are not re-added.
+  2. An issue that is open while its card is in Done for two passes in a row
+     was reopened, so the card goes back to To Do. The first pass only notes
+     it: GitHub takes a few seconds to close the issue of a card that has just
+     reached Done.
+
+The reverse case waits the same way. A closed issue whose card is not in Done
+is normally about to be moved there by GitHub; only if the card is still
+outside Done on the next pass is the status copied, which reopens the issue.
+
+Sprints: only cards in In Progress, Testing and Chờ bạn belong to a sprint. A
+card there without one gets the sprint running today, a To Do card loses its
+sprint, and a Done card keeps the one it was finished in. On the first run of
+each week (Monday, Vietnam time) the week's sprint is created if it is missing
+("Sprint N" -> "Sprint N+1", same length) and the cards in those three columns
+move to it from past sprints. While nothing on the project has changed since
+the start of the previous week, no sprint is created. A project that never had
+a sprint is skipped. Existing sprints keep their IDs, so no card loses its value.
 
 Backfill: with BACKFILL on, the run first adds every open issue of the linked
-repositories that is not on the board yet, archived cards included, placed the
-same way; an issue without a status goes to "To Do". Running it again only
-adds what is still missing, which includes cards people removed on purpose.
+repositories that is not on the board yet, archived cards included, in To Do.
+Running it again only adds what is still missing, which includes cards people
+removed on purpose.
 
-Sprints: on the first pass of each week (Monday, Vietnam time), every open
-project in PROJECTS whose items changed during the past week gets the week's
-sprint if it has none yet ("Sprint N" -> "Sprint N+1", same length), and items
-of the sprint that just ended whose Status is not Done move to it. Done items
-stay in their sprint; items without a sprint are left alone. A project with no
-activity that week, or that never had a sprint, is skipped. Existing sprints
-keep their IDs, so no item loses its value.
+Checking: each pass starts by checking that every listed project has the five
+columns above. If one is missing, the pass reports it and writes nothing.
 
-Syncing:
-
-People drag cards on the board; agents set the issue's repository status.
-Neither change records a usable timestamp (issue status has none), so each
-run compares the current statuses with the snapshot from the previous run
-to tell which side moved, and copies that side to the other:
-
-  board moved, issue did not  -> set issue status
-  issue moved, board did not  -> set board Status
-  both moved to different stages -> the side updated last wins
-
-Only a status change counts as a move, so a comment that bumps the issue's
-updatedAt is ignored. updatedAt only breaks the tie when both statuses moved
-since the last pass.
-
-Statuses are compared by stage, so equivalent values never overwrite each
-other (board "Testing" and issue "In review" already agree). An item seen
-for the first time is only recorded, never written.
-
-Checking: each run starts by logging whether every listed project has the
-Status options and the Sprint field these steps rely on, and how many
-repositories, open issues and items it has.
+Never touched: comments, any other field, and the options, fields and views of
+the project, apart from adding the weekly sprint.
 
 Errors: reads are retried with backoff on HTTP 5xx and network failures.
 Writes are never resent, since a failed one may still have been applied; the
 next pass reads the current state and does whatever is still missing.
 
-Logs hold only counts, project numbers and status names. GraphQL error
-messages can quote repository names, so only their type is reported.
+Logs are public, so they hold only counts, project numbers, and column and
+status names. GraphQL error messages can quote repository names, so only their
+type is reported.
 
 Env:
   GH_TOKEN       token that can read/write the org's projects and issues
   ORG            organization login (default: jason-nguyen17-organization)
   PROJECTS       space-separated project numbers; nothing else is touched
-  SNAPSHOT       snapshot file path (default: state/snapshot.json)
+  SNAPSHOT       path of the file remembering which cards wait for a second
+                 pass (default: state/snapshot.json)
   ADDED          auto-add state file path (default: state/added.json)
   SPRINTS        sprint state file path (default: state/sprints.json)
-  TODAY          override today's date (YYYY-MM-DD) to test the sprint step
-  ADD_PULL_REQUESTS  "true" also adds new pull requests (default: false; the
-                 boards track issues, and PRs show through their linked issue)
+  TODAY          override today's date (YYYY-MM-DD) to test the sprint steps
+  ADD_PULL_REQUESTS  "true" also adds new open pull requests (default: false)
   BACKFILL       "true" adds existing open issues once (default: false)
   DRY_RUN        writes only when "false"; anything else just logs planned
                  changes (default: true)
   ITERATIONS     passes per run (default: 1)
   INTERVAL       seconds between passes (default: 60)
-  VERBOSE        "true" logs each item; keep off where logs are public, since
-                 private repository names and statuses would show
 """
 import http.client
 import json
@@ -101,18 +102,14 @@ ADD_OVERLAP_SECONDS = 1800
 DRY_RUN = os.environ.get("DRY_RUN", "true").lower() != "false"
 ITERATIONS = int(os.environ.get("ITERATIONS", "1"))
 INTERVAL = int(os.environ.get("INTERVAL", "60"))
-VERBOSE = os.environ.get("VERBOSE", "false") == "true"
 RETRY_DELAYS = (2, 5, 15)  # seconds before each retry of a failed read
+WRITE_DELAY = 1  # seconds after each write, to stay below GitHub's burst limit
 
-BOARD_STAGE = {"To Do": "todo", "In Progress": "doing", "Resolved": "review",
-               "Testing": "review", "Done": "done"}
-ISSUE_STAGE = {"Draft": "todo", "Backlog": "todo", "Todo": "todo",
-               "In progress": "doing", "In review": "review", "Done": "done",
-               "Not planned": "done", "Duplicate": "done"}
-BOARD_FOR_STAGE = {"todo": "To Do", "doing": "In Progress",
-                   "review": "Resolved", "done": "Done"}
-ISSUE_FOR_STAGE = {"todo": "Todo", "doing": "In progress",
-                   "review": "In review", "done": "Done"}
+TO_DO, DONE = "To Do", "Done"
+ISSUE_STATUS = {TO_DO: "Todo", "In Progress": "In progress", "Testing": "In review",
+                "Chờ bạn": "Backlog", DONE: "Done"}  # board column -> issue status
+SPRINT_COLUMNS = ("In Progress", "Testing", "Chờ bạn")
+KEEP_WHEN_DONE = ("Not planned", "Duplicate")
 
 ITEMS_QUERY = """
 query($org: String!, $number: Int!, $after: String) {
@@ -122,18 +119,29 @@ query($org: String!, $number: Int!, $after: String) {
       field(name: "Status") {
         ... on ProjectV2SingleSelectField { id options { id name } }
       }
+      fields(first: 50) {
+        nodes {
+          ... on ProjectV2IterationField {
+            id name
+            configuration { iterations { id startDate duration } }
+          }
+        }
+      }
       items(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
-          id
+          id isArchived
           content {
             ... on Issue {
-              id number updatedAt status { name }
-              repository { nameWithOwner planningStatuses(first: 20) { nodes { id name } } }
+              id state status { name }
+              repository { planningStatuses(first: 20) { nodes { id name } } }
             }
           }
-          fieldValueByName(name: "Status") {
-            ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt }
+          status: fieldValueByName(name: "Status") {
+            ... on ProjectV2ItemFieldSingleSelectValue { name }
+          }
+          sprint: fieldValueByName(name: "Sprint") {
+            ... on ProjectV2ItemFieldIterationValue { iterationId }
           }
         }
       }
@@ -161,14 +169,6 @@ query($org: String!, $number: Int!) {
       field(name: "Status") {
         ... on ProjectV2SingleSelectField { id options { id name } }
       }
-      fields(first: 50) {
-        nodes {
-          ... on ProjectV2IterationField {
-            id name
-            configuration { iterations { id startDate duration } }
-          }
-        }
-      }
       repositories(first: 100) { nodes { nameWithOwner } }
     }
   }
@@ -180,10 +180,16 @@ NEW_CONTENT_QUERY = """
 query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     issues(first: 30, orderBy: {field: CREATED_AT, direction: DESC}) {
-      nodes { id createdAt status { name } }
+      nodes {
+        id createdAt state
+        projectItems(first: 50, includeArchived: true) { nodes { project { id } } }
+      }
     }
     pullRequests(first: 30, orderBy: {field: CREATED_AT, direction: DESC}) {
-      nodes { id createdAt state }
+      nodes {
+        id createdAt state
+        projectItems(first: 50, includeArchived: true) { nodes { project { id } } }
+      }
     }
   }
 }"""
@@ -196,7 +202,6 @@ query($owner: String!, $name: String!, $after: String) {
       pageInfo { hasNextPage endCursor }
       nodes {
         id
-        status { name }
         projectItems(first: 50, includeArchived: true) { nodes { project { id } } }
       }
     }
@@ -303,6 +308,14 @@ mutation($project: ID!, $item: ID!, $field: ID!, $iteration: String!) {
   }
 }"""
 
+CLEAR_ITEM_FIELD = """
+mutation($project: ID!, $item: ID!, $field: ID!) {
+  clearProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item,
+      fieldId: $field}) {
+    clientMutationId
+  }
+}"""
+
 
 def send(request):
     with urllib.request.urlopen(request, timeout=60) as response:
@@ -351,130 +364,160 @@ def graphql(query, **variables):
     return body["data"]
 
 
+def write(mutation, **variables):
+    """Send one mutation, or nothing in a dry run."""
+    if DRY_RUN:
+        return None
+    data = graphql(mutation, **variables)
+    time.sleep(WRITE_DELAY)
+    return data
+
+
 def load_project(number):
-    """Return (project, items); items are issues that have a repository status."""
-    after, items, project = None, [], None
+    """Return (project, cards), without archived cards and ones the token can't read."""
+    after, cards = None, []
     while True:
         data = graphql(ITEMS_QUERY, org=ORG, number=number, after=after)
         project = data["organization"]["projectV2"]
         page = project["items"]
         for node in page["nodes"]:
-            issue = node["content"] or {}
-            value = node["fieldValueByName"] or {}
-            board = value.get("name")
-            status = (issue.get("status") or {}).get("name")
-            if not issue.get("id") or status is None:
+            content = node["content"]
+            if content is None or node["isArchived"]:
                 continue
-            items.append({
-                "item": node["id"],
-                "issue": issue["id"],
-                "ref": f'{issue["repository"]["nameWithOwner"]}#{issue["number"]}',
-                "board": board,
-                "status": status,
-                "board_updated": value.get("updatedAt") or "",
-                "issue_updated": issue.get("updatedAt") or "",
-                "issue_statuses": {s["name"]: s["id"] for s in
-                                   issue["repository"]["planningStatuses"]["nodes"]},
+            # Only an issue has a status to copy to; drafts and PRs are empty here.
+            statuses = (content.get("repository") or {}).get("planningStatuses") or {}
+            cards.append({
+                "id": node["id"],
+                "column": (node["status"] or {}).get("name"),
+                "sprint": (node["sprint"] or {}).get("iterationId"),
+                "issue": content.get("id"),
+                "closed": content.get("state") == "CLOSED",
+                "status": (content.get("status") or {}).get("name"),
+                "status_ids": {s["name"]: s["id"] for s in statuses.get("nodes") or []},
             })
         if not page["pageInfo"]["hasNextPage"]:
-            return project, items
+            return project, cards
         after = page["pageInfo"]["endCursor"]
 
 
 def check_pass():
-    """Log whether each project has the fields the other steps need."""
+    """Report whether each project has what the other steps need.
+
+    Returns False if any of the five columns is missing; nothing may be written then.
+    """
+    ready = True
     for number in PROJECTS:
         project = graphql(CHECK_QUERY, org=ORG, number=number)["organization"]["projectV2"]
         names = [o["name"] for o in (project["field"] or {}).get("options", [])]
-        missing = [name for name in BOARD_STAGE if name not in names]
-        extra = sum(name not in BOARD_STAGE for name in names)
+        missing = [name for name in ISSUE_STATUS if name not in names]
+        extra = sum(name not in ISSUE_STATUS for name in names)
         config = (project["sprint"] or {}).get("configuration")
         sprints = (f"{len(config['iterations'])} current or upcoming, "
                    f"{len(config['completedIterations'])} completed" if config else "no Sprint field")
         repos = project["repositories"]
         open_issues = sum(repo["issues"]["totalCount"] for repo in repos["nodes"] if repo)
-        print(f"check: project {number}: Status missing {missing or 'nothing'}, "
-              f"{extra} other option(s); sprints: {sprints}")
+        print(f"check: project {number}: {len(ISSUE_STATUS) - len(missing)} of "
+              f"{len(ISSUE_STATUS)} columns found, {extra} other option(s); sprints: {sprints}")
         print(f"check: project {number}: {repos['totalCount']} linked repository(ies) with "
               f"{open_issues} open issue(s); {project['items']['totalCount']} item(s) on the board")
+        if missing:
+            ready = False
+            # "::error::" also shows the message on the run's summary page.
+            print(f"::error::project {number}: Status column(s) missing: {', '.join(missing)}. "
+                  "Nothing is written until they are back.")
+    return ready
 
 
-def decide(item, previous):
-    """Return ("issue"|"board", target name) or None."""
-    board_stage = BOARD_STAGE.get(item["board"])
-    issue_stage = ISSUE_STAGE.get(item["status"])
-    if board_stage is None or issue_stage is None or board_stage == issue_stage:
-        return None
-    if previous is None:
-        return None  # first sight: no way to tell which side is newer
-    board_moved = board_stage != previous["board"]
-    issue_moved = issue_stage != previous["issue"]
-    if board_moved and issue_moved:
-        board_moved = item.get("board_updated", "") >= item.get("issue_updated", "")
-    if board_moved:
-        return "issue", ISSUE_FOR_STAGE[board_stage]
-    if issue_moved:
-        return "board", BOARD_FOR_STAGE[issue_stage]
-    return None  # disagreement predates the snapshot; leave it to people
+def decide(card, noted, sprint_id):
+    """Return the changes a card needs: any of "column", "status" and "sprint".
+
+    `noted` is what the previous pass noted about the card. "note" in the result
+    means the card and its issue disagree about being done; the first time that
+    is seen nothing else changes, since GitHub may be about to settle it.
+    """
+    column, changes = card["column"], {}
+    if column not in ISSUE_STATUS:
+        return changes
+    if card["issue"]:
+        if card["closed"] != (column == DONE):
+            changes["note"] = "closed" if card["closed"] else "reopened"
+            if noted != changes["note"]:
+                return changes
+            if changes["note"] == "reopened":
+                column = changes["column"] = TO_DO
+        target = ISSUE_STATUS[column]
+        kept = column == DONE and card["status"] in KEEP_WHEN_DONE
+        # Setting a status also reopens the issue, so a closed one needs it regardless.
+        if (card["status"] != target and not kept) or changes.get("note") == "closed":
+            changes["status"] = target
+    if column in SPRINT_COLUMNS and not card["sprint"] and sprint_id:
+        changes["sprint"] = sprint_id
+    elif column == TO_DO and card["sprint"]:
+        changes["sprint"] = None
+    return changes
 
 
 def sync_pass(snapshot):
-    totals = {"issue": 0, "board": 0}
-    seen = set()
+    """Copy each card's column to its issue, and fix reopened cards and sprints."""
+    notes = {}
     for number in PROJECTS:
-        project, items = load_project(number)
+        project, cards = load_project(number)
         options = {o["name"]: o["id"] for o in project["field"]["options"]}
-        counts = {"issue": 0, "board": 0}
-        for item in items:
-            seen.add(item["item"])
-            change = decide(item, snapshot.get(item["item"]))
-            if change and change[0] == "issue" and change[1] not in item["issue_statuses"]:
-                print(f"  warning: a repository has no issue status {change[1]!r}")
-                change = None
-            if change and change[0] == "board" and change[1] not in options:
-                print(f"  warning: project {number} has no Status {change[1]!r}")
-                change = None
-            if change:
-                side, target = change
-                counts[side] += 1
-                if VERBOSE:
-                    print(f'  {item["ref"]}: board {item["board"]!r}, issue '
-                          f'{item["status"]!r} -> {side} {target!r}')
-                if not DRY_RUN:
-                    if side == "issue":
-                        graphql(SET_ISSUE, issue=item["issue"],
-                                status=item["issue_statuses"][target])
-                        item["status"] = target
-                    else:
-                        graphql(SET_BOARD, project=project["id"], item=item["item"],
-                                field=project["field"]["id"], option=options[target])
-                        item["board"] = target
-            snapshot[item["item"]] = {"board": BOARD_STAGE.get(item["board"]),
-                                      "issue": ISSUE_STAGE.get(item["status"])}
-        print(f"project {number}: {len(items)} item(s) have an issue status")
-        print(f"project {number}: {counts['issue']} issue(s), {counts['board']} board item(s)")
-        for side in totals:
-            totals[side] += counts[side]
-    for key in set(snapshot) - seen:
-        del snapshot[key]  # item left the projects or lost its issue status
-    verb = "would change" if DRY_RUN else "changed"
-    print(f"{verb}: {totals['issue']} issue(s), {totals['board']} board item(s)")
+        sprint_field, sprint = current_sprint(project)
+        plans = []
+        for card in cards:
+            changes = decide(card, snapshot.get(card["id"]), sprint["id"] if sprint else None)
+            if "status" in changes and changes["status"] not in card["status_ids"]:
+                print(f"  warning: a repository has no issue status {changes['status']!r}")
+                del changes["status"]
+            if "note" in changes:
+                notes[card["id"]] = changes["note"]
+            plans.append((card, changes))
+
+        # Columns first: the board is the source of truth, so leave as little
+        # time as possible for someone to move a card after it was read.
+        reopened = [card for card, changes in plans if "column" in changes]
+        for card in reopened:
+            write(SET_BOARD, project=project["id"], item=card["id"],
+                  field=project["field"]["id"], option=options[TO_DO])
+        statuses, reopens, assigned, cleared = {}, 0, 0, 0
+        for card, changes in plans:
+            if "status" in changes:
+                target = changes["status"]
+                statuses[target] = statuses.get(target, 0) + 1
+                reopens += card["closed"] and target != ISSUE_STATUS[DONE]
+                write(SET_ISSUE, issue=card["issue"], status=card["status_ids"][target])
+            if changes.get("sprint"):
+                assigned += 1
+                write(SET_ITEM_SPRINT, project=project["id"], item=card["id"],
+                      field=sprint_field["id"], iteration=changes["sprint"])
+            elif "sprint" in changes:
+                cleared += 1
+                write(CLEAR_ITEM_FIELD, project=project["id"], item=card["id"],
+                      field=sprint_field["id"])
+
+        waiting = sum("note" in changes and len(changes) == 1 for _, changes in plans)
+        unknown = sum(card["column"] not in ISSUE_STATUS for card in cards)
+        detail = ", ".join(f"{name} {n}" for name, n in sorted(statuses.items())) or "none"
+        verb = "would change" if DRY_RUN else "changed"
+        print(f"project {number}: {len(cards)} card(s) read, {unknown} without a known column")
+        print(f"project {number}: {verb} column of {len(reopened)} card(s) "
+              f"(reopened issue, Done -> To Do); {waiting} waiting for a second pass")
+        print(f"project {number}: {verb} status of {sum(statuses.values())} issue(s) "
+              f"({detail}); {reopens} of them reopened")
+        print(f"project {number}: {verb} sprint of {assigned + cleared} card(s) "
+              f"({assigned} assigned, {cleared} cleared)")
+    # Replace rather than merge: a note only counts for the very next pass.
+    snapshot.clear()
+    snapshot.update(notes)
 
 
 def iso(moment):
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-ITEM_SPRINT_QUERY = """
-query($item: ID!) {
-  node(id: $item) {
-    ... on ProjectV2Item {
-      fieldValueByName(name: "Sprint") {
-        ... on ProjectV2ItemFieldIterationValue { iterationId }
-      }
-    }
-  }
-}"""
+def current_day():
+    return date.fromisoformat(TODAY) if TODAY else datetime.now(SPRINT_TZ).date()
 
 
 def current_sprint(project):
@@ -482,7 +525,7 @@ def current_sprint(project):
     field = next((f for f in project["fields"]["nodes"] if f.get("name") == "Sprint"), None)
     if not field:
         return None, None
-    today = datetime.now(SPRINT_TZ).date()
+    today = current_day()
     for sprint in field["configuration"]["iterations"]:
         start = date.fromisoformat(sprint["startDate"])
         if start <= today < start + timedelta(days=sprint["duration"]):
@@ -490,23 +533,23 @@ def current_sprint(project):
     return field, None
 
 
-def add_card(project, content_id, stage):
-    """Add an issue/PR to a project, with the Status and sprint it belongs in."""
-    item = graphql(ADD_ITEM, project=project["id"],
-                   content=content_id)["addProjectV2ItemById"]["item"]
-    board = (item["fieldValueByName"] or {}).get("name")
-    options = {o["name"]: o["id"] for o in (project["field"] or {}).get("options", [])}
-    target = BOARD_FOR_STAGE.get(stage)
-    untouched = board in (None, "To Do")
-    if stage and untouched and BOARD_STAGE.get(board) != stage and target in options:
-        graphql(SET_BOARD, project=project["id"], item=item["id"],
-                field=project["field"]["id"], option=options[target])
-    # Put the card in the running sprint unless someone already chose one.
-    sprint_field, sprint = current_sprint(project)
-    if sprint and stage != "done" and not graphql(
-            ITEM_SPRINT_QUERY, item=item["id"])["node"]["fieldValueByName"]:
-        graphql(SET_ITEM_SPRINT, project=project["id"], item=item["id"],
-                field=sprint_field["id"], iteration=sprint["id"])
+def on_board(content, project):
+    """True if an issue/PR has a card on the project, archived ones included."""
+    return any(item["project"]["id"] == project["id"]
+               for item in content["projectItems"]["nodes"] if item and item["project"])
+
+
+def add_card(project, content_id):
+    """Add an issue/PR to a project in To Do; To Do cards have no sprint."""
+    data = write(ADD_ITEM, project=project["id"], content=content_id)
+    if data is None:
+        return
+    item = data["addProjectV2ItemById"]["item"]
+    # A value here means someone added the card moments ago; leave their column.
+    if not item["fieldValueByName"]:
+        options = {o["name"]: o["id"] for o in project["field"]["options"]}
+        write(SET_BOARD, project=project["id"], item=item["id"],
+              field=project["field"]["id"], option=options[TO_DO])
 
 
 def backfill_pass():
@@ -516,8 +559,6 @@ def backfill_pass():
         project = graphql(LINKED_QUERY, org=ORG, number=number)["organization"]["projectV2"]
         if project["closed"]:
             continue
-        if not current_sprint(project)[1]:
-            print(f"backfill: project {number} has no sprint running today, cards get none")
         for repo in project["repositories"]["nodes"]:
             owner, name = repo["nameWithOwner"].split("/")
             # Read every page first: adding cards must not disturb the paging.
@@ -530,21 +571,17 @@ def backfill_pass():
                     break
                 after = page["pageInfo"]["endCursor"]
             for issue in issues:
-                if any(item["project"]["id"] == project["id"]
-                       for item in issue["projectItems"]["nodes"] if item and item["project"]):
+                if on_board(issue, project):
                     present += 1
                     continue
-                if not DRY_RUN:
-                    stage = ISSUE_STAGE.get((issue["status"] or {}).get("name"), "todo")
-                    add_card(project, issue["id"], stage)
-                    time.sleep(1)  # stay below GitHub's limit on bursts of writes
+                add_card(project, issue["id"])
                 added += 1
     print(f"backfill: {added} open issue(s) {'would be added' if DRY_RUN else 'added'}, "
           f"{present} already on the board")
 
 
 def add_pass(state):
-    """Add issues/PRs created since the last pass to their linked projects."""
+    """Add open issues created since the last pass to their linked projects."""
     now = datetime.now(timezone.utc)
     if "since" not in state:
         state["since"], state["done"] = iso(now), {}
@@ -571,15 +608,13 @@ def add_pass(state):
         for content in contents:
             if content["createdAt"] < window_start or content["id"] in state["done"]:
                 continue
-            status = (content.get("status") or {}).get("name")
-            # A pull request has no issue status: one already merged or closed is done.
-            stage = ISSUE_STAGE.get(status) or (
-                "done" if content.get("state") in ("MERGED", "CLOSED") else None)
+            # One closed before it got a card would only be taken for a reopened one.
+            if content["state"] != "OPEN":
+                continue
             for project in projects:
-                added += 1
-                if DRY_RUN:
-                    continue
-                add_card(project, content["id"], stage)
+                if not on_board(content, project):
+                    added += 1
+                    add_card(project, content["id"])
             state["done"][content["id"]] = iso(now)
 
     # Forget handled items once they fall out of the look-back window.
@@ -595,8 +630,8 @@ def next_sprint_title(title, start):
 
 
 def sprint_pass(state):
-    """Start the week's sprint and carry unfinished items into it."""
-    today = date.fromisoformat(TODAY) if TODAY else datetime.now(SPRINT_TZ).date()
+    """Start the week's sprint and move the cards being worked on into it."""
+    today = current_day()
     monday = today - timedelta(days=today.weekday())
     week = monday.isoformat()
     week_start = datetime.combine(monday - timedelta(days=7), datetime.min.time(), SPRINT_TZ)
@@ -627,13 +662,14 @@ def sprint_pass(state):
         active = any(max(i["updatedAt"], (i["content"] or {}).get("updatedAt") or "") >= active_since
                      for i in items)
         if not active:
-            print(f"sprint: project {project['number']}: no activity last week, skipped")
-            state[project["id"]] = week
+            # Not marked as handled, so the sprint starts once work resumes.
+            print(f"sprint: project {project['number']}: no activity since last week, skipped")
             continue
 
+        past = {i["id"] for i in sprints if i["startDate"] < week}
         carry = [i for i in items
-                 if (i["sprint"] or {}).get("iterationId") == ended["id"]
-                 and BOARD_STAGE.get((i["status"] or {}).get("name")) != "done"]
+                 if (i["sprint"] or {}).get("iterationId") in past
+                 and (i["status"] or {}).get("name") in SPRINT_COLUMNS]
         title = current["title"] if current else next_sprint_title(ended["title"], week)
         verb = "would" if DRY_RUN else "did"
         print(f"sprint: project {project['number']}: {verb} "
@@ -643,14 +679,14 @@ def sprint_pass(state):
         if not current:
             keep = [{k: i[k] for k in ("id", "title", "startDate", "duration")} for i in sprints]
             new = {"title": title, "startDate": week, "duration": config["duration"]}
-            result = graphql(SET_SPRINTS, field=field["id"],
-                             start=min(i["startDate"] for i in sprints),
-                             duration=config["duration"], iterations=keep + [new])
+            result = write(SET_SPRINTS, field=field["id"],
+                           start=min(i["startDate"] for i in sprints),
+                           duration=config["duration"], iterations=keep + [new])
             current = next(i for i in result["updateProjectV2Field"]["projectV2Field"]
                            ["configuration"]["iterations"] if i["startDate"] == week)
         for item in carry:
-            graphql(SET_ITEM_SPRINT, project=project["id"], item=item["id"],
-                    field=field["id"], iteration=current["id"])
+            write(SET_ITEM_SPRINT, project=project["id"], item=item["id"],
+                  field=field["id"], iteration=current["id"])
         state[project["id"]] = week
 
 
@@ -670,15 +706,13 @@ def save_json(path, data):
 
 def main():
     snapshot, added, sprints = load_json(SNAPSHOT), load_json(ADDED), load_json(SPRINTS)
-    print(f"dry run: {DRY_RUN}, snapshot entries: {len(snapshot)}")
+    print(f"dry run: {DRY_RUN}, card(s) noted by the last run: {len(snapshot)}")
     for i in range(ITERATIONS):
         if i:
             time.sleep(INTERVAL)
+        if not check_pass():
+            continue
         if not i:
-            try:
-                check_pass()
-            except Exception as error:  # the check is informational only
-                print(f"check: failed: {error}")
             try:
                 sprint_pass(sprints)
             except Exception as error:  # keep syncing even if the sprint step fails

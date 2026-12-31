@@ -1,4 +1,4 @@
-name: Sync project Status and issue status
+name: Copy project Status to issue status
 
 # Each run makes one pass a minute, then dispatches the next run, so passes
 # continue back to back. GitHub's schedule is unreliable at short intervals;
@@ -53,7 +53,7 @@ jobs:
       - if: env.HAS_TOKEN == 'true'
         uses: actions/checkout@v4
 
-      # The snapshot holds only opaque item IDs and stage names.
+      # The state holds only opaque IDs, dates and a one-word note per waiting card.
       - if: env.HAS_TOKEN == 'true'
         uses: actions/cache/restore@v4
         with:
@@ -69,12 +69,12 @@ jobs:
           PROJECTS: "2"
           ITERATIONS: ${{ inputs.iterations || '5' }}
           INTERVAL: "60"
-          ADD_PULL_REQUESTS: "true"
+          ADD_PULL_REQUESTS: "false"
           BACKFILL: ${{ inputs.backfill || false }}
         run: python3 scripts/sync-status.py
 
-      # A dry run must not advance the snapshot, or changes it saw would never
-      # be copied once writing is turned on.
+      # A dry run must not save its state: it would mark new issues as added and
+      # the week's sprint as started when neither was written.
       - if: always() && env.HAS_TOKEN == 'true' && env.DRY_RUN == 'false' && hashFiles('state/snapshot.json') != ''
         uses: actions/cache/save@v4
         with:
