@@ -41,6 +41,10 @@ Statuses are compared by stage, so equivalent values never overwrite each
 other (board "Testing" and issue "In review" already agree). An item seen
 for the first time is only recorded, never written.
 
+Checking: each run starts by logging whether every listed project has the
+Status options and the Sprint field these steps rely on, and how many
+repositories, open issues and items it has.
+
 Errors: reads are retried with backoff on HTTP 5xx and network failures.
 Writes are never resent, since a failed one may still have been applied; the
 next pass reads the current state and does whatever is still missing.
@@ -190,6 +194,27 @@ mutation($project: ID!, $content: ID!) {
 }"""
 
 
+CHECK_QUERY = """
+query($org: String!, $number: Int!) {
+  organization(login: $org) {
+    projectV2(number: $number) {
+      field(name: "Status") {
+        ... on ProjectV2SingleSelectField { options { name } }
+      }
+      sprint: field(name: "Sprint") {
+        ... on ProjectV2IterationField {
+          configuration { iterations { id } completedIterations { id } }
+        }
+      }
+      items { totalCount }
+      repositories(first: 100) {
+        totalCount
+        nodes { issues(states: OPEN) { totalCount } }
+      }
+    }
+  }
+}"""
+
 SPRINT_PROJECT_QUERY = """
 query($org: String!, $number: Int!) {
   organization(login: $org) {
@@ -334,6 +359,24 @@ def load_project(number):
         after = page["pageInfo"]["endCursor"]
 
 
+def check_pass():
+    """Log whether each project has the fields the other steps need."""
+    for number in PROJECTS:
+        project = graphql(CHECK_QUERY, org=ORG, number=number)["organization"]["projectV2"]
+        names = [o["name"] for o in (project["field"] or {}).get("options", [])]
+        missing = [name for name in BOARD_STAGE if name not in names]
+        extra = sum(name not in BOARD_STAGE for name in names)
+        config = (project["sprint"] or {}).get("configuration")
+        sprints = (f"{len(config['iterations'])} current or upcoming, "
+                   f"{len(config['completedIterations'])} completed" if config else "no Sprint field")
+        repos = project["repositories"]
+        open_issues = sum(repo["issues"]["totalCount"] for repo in repos["nodes"] if repo)
+        print(f"check: project {number}: Status missing {missing or 'nothing'}, "
+              f"{extra} other option(s); sprints: {sprints}")
+        print(f"check: project {number}: {repos['totalCount']} linked repository(ies) with "
+              f"{open_issues} open issue(s); {project['items']['totalCount']} item(s) on the board")
+
+
 def decide(item, previous):
     """Return ("issue"|"board", target name) or None."""
     board_stage = BOARD_STAGE.get(item["board"])
@@ -386,6 +429,7 @@ def sync_pass(snapshot):
                         item["board"] = target
             snapshot[item["item"]] = {"board": BOARD_STAGE.get(item["board"]),
                                       "issue": ISSUE_STAGE.get(item["status"])}
+        print(f"project {number}: {len(items)} item(s) have an issue status")
         print(f"project {number}: {counts['issue']} issue(s), {counts['board']} board item(s)")
         for side in totals:
             totals[side] += counts[side]
@@ -570,6 +614,10 @@ def main():
         if i:
             time.sleep(INTERVAL)
         if not i:
+            try:
+                check_pass()
+            except Exception as error:  # the check is informational only
+                print(f"check: failed: {error}")
             try:
                 sprint_pass(sprints)
             except Exception as error:  # keep syncing even if the sprint step fails
