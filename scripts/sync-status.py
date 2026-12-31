@@ -14,6 +14,11 @@ card that is not done and has no sprint goes into the sprint running today.
 Items removed from a board are not re-added, since only newly created ones
 are considered.
 
+Backfill: with BACKFILL on, the run first adds every open issue of the linked
+repositories that is not on the board yet, archived cards included, placed the
+same way; an issue without a status goes to "To Do". Running it again only
+adds what is still missing, which includes cards people removed on purpose.
+
 Sprints: on the first pass of each week (Monday, Vietnam time), every open
 project in PROJECTS whose items changed during the past week gets the week's
 sprint if it has none yet ("Sprint N" -> "Sprint N+1", same length), and items
@@ -62,6 +67,7 @@ Env:
   TODAY          override today's date (YYYY-MM-DD) to test the sprint step
   ADD_PULL_REQUESTS  "true" also adds new pull requests (default: false; the
                  boards track issues, and PRs show through their linked issue)
+  BACKFILL       "true" adds existing open issues once (default: false)
   DRY_RUN        writes only when "false"; anything else just logs planned
                  changes (default: true)
   ITERATIONS     passes per run (default: 1)
@@ -88,6 +94,7 @@ SPRINTS = os.environ.get("SPRINTS", "state/sprints.json")
 TODAY = os.environ.get("TODAY")
 SPRINT_TZ = timezone(timedelta(hours=7))  # weeks start Monday 00:00 in Vietnam
 ADD_PULL_REQUESTS = os.environ.get("ADD_PULL_REQUESTS", "false") == "true"
+BACKFILL = os.environ.get("BACKFILL", "false") == "true"
 # Look back this far on every pass, skipping items already handled, so an
 # item created while a run was starting or failing is still picked up.
 ADD_OVERLAP_SECONDS = 1800
@@ -177,6 +184,21 @@ query($owner: String!, $name: String!) {
     }
     pullRequests(first: 30, orderBy: {field: CREATED_AT, direction: DESC}) {
       nodes { id createdAt state }
+    }
+  }
+}"""
+
+OPEN_ISSUES_QUERY = """
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 100, after: $after, states: OPEN,
+           orderBy: {field: CREATED_AT, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id
+        status { name }
+        projectItems(first: 50, includeArchived: true) { nodes { project { id } } }
+      }
     }
   }
 }"""
@@ -468,6 +490,59 @@ def current_sprint(project):
     return field, None
 
 
+def add_card(project, content_id, stage):
+    """Add an issue/PR to a project, with the Status and sprint it belongs in."""
+    item = graphql(ADD_ITEM, project=project["id"],
+                   content=content_id)["addProjectV2ItemById"]["item"]
+    board = (item["fieldValueByName"] or {}).get("name")
+    options = {o["name"]: o["id"] for o in (project["field"] or {}).get("options", [])}
+    target = BOARD_FOR_STAGE.get(stage)
+    untouched = board in (None, "To Do")
+    if stage and untouched and BOARD_STAGE.get(board) != stage and target in options:
+        graphql(SET_BOARD, project=project["id"], item=item["id"],
+                field=project["field"]["id"], option=options[target])
+    # Put the card in the running sprint unless someone already chose one.
+    sprint_field, sprint = current_sprint(project)
+    if sprint and stage != "done" and not graphql(
+            ITEM_SPRINT_QUERY, item=item["id"])["node"]["fieldValueByName"]:
+        graphql(SET_ITEM_SPRINT, project=project["id"], item=item["id"],
+                field=sprint_field["id"], iteration=sprint["id"])
+
+
+def backfill_pass():
+    """Add every open issue of the linked repositories that is not on the board."""
+    added = present = 0
+    for number in PROJECTS:
+        project = graphql(LINKED_QUERY, org=ORG, number=number)["organization"]["projectV2"]
+        if project["closed"]:
+            continue
+        if not current_sprint(project)[1]:
+            print(f"backfill: project {number} has no sprint running today, cards get none")
+        for repo in project["repositories"]["nodes"]:
+            owner, name = repo["nameWithOwner"].split("/")
+            # Read every page first: adding cards must not disturb the paging.
+            issues, after = [], None
+            while True:
+                page = graphql(OPEN_ISSUES_QUERY, owner=owner, name=name,
+                               after=after)["repository"]["issues"]
+                issues += page["nodes"]
+                if not page["pageInfo"]["hasNextPage"]:
+                    break
+                after = page["pageInfo"]["endCursor"]
+            for issue in issues:
+                if any(item["project"]["id"] == project["id"]
+                       for item in issue["projectItems"]["nodes"] if item and item["project"]):
+                    present += 1
+                    continue
+                if not DRY_RUN:
+                    stage = ISSUE_STAGE.get((issue["status"] or {}).get("name"), "todo")
+                    add_card(project, issue["id"], stage)
+                    time.sleep(1)  # stay below GitHub's limit on bursts of writes
+                added += 1
+    print(f"backfill: {added} open issue(s) {'would be added' if DRY_RUN else 'added'}, "
+          f"{present} already on the board")
+
+
 def add_pass(state):
     """Add issues/PRs created since the last pass to their linked projects."""
     now = datetime.now(timezone.utc)
@@ -504,21 +579,7 @@ def add_pass(state):
                 added += 1
                 if DRY_RUN:
                     continue
-                item = graphql(ADD_ITEM, project=project["id"],
-                               content=content["id"])["addProjectV2ItemById"]["item"]
-                board = (item["fieldValueByName"] or {}).get("name")
-                options = {o["name"]: o["id"] for o in (project["field"] or {}).get("options", [])}
-                target = BOARD_FOR_STAGE.get(stage)
-                untouched = board in (None, "To Do")
-                if stage and untouched and BOARD_STAGE.get(board) != stage and target in options:
-                    graphql(SET_BOARD, project=project["id"], item=item["id"],
-                            field=project["field"]["id"], option=options[target])
-                # Put the card in the running sprint unless someone already chose one.
-                sprint_field, sprint = current_sprint(project)
-                if sprint and stage != "done" and not graphql(
-                        ITEM_SPRINT_QUERY, item=item["id"])["node"]["fieldValueByName"]:
-                    graphql(SET_ITEM_SPRINT, project=project["id"], item=item["id"],
-                            field=sprint_field["id"], iteration=sprint["id"])
+                add_card(project, content["id"], stage)
             state["done"][content["id"]] = iso(now)
 
     # Forget handled items once they fall out of the look-back window.
@@ -623,6 +684,8 @@ def main():
             except Exception as error:  # keep syncing even if the sprint step fails
                 print(f"sprint: failed: {error}")
             save_json(SPRINTS, sprints)
+            if BACKFILL:
+                backfill_pass()
         add_pass(added)
         save_json(ADDED, added)
         sync_pass(snapshot)
