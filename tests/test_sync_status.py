@@ -33,8 +33,8 @@ class FakeGitHub:
         self.cards[key] = {"column": column, "status": status, "closed": closed, "sprint": sprint}
         return self.cards[key]
 
-    def issue(self, state="OPEN", on_board=False):
-        created = datetime.now(timezone.utc) - timedelta(seconds=5)
+    def issue(self, state="OPEN", on_board=False, age=90):
+        created = datetime.now(timezone.utc) - timedelta(seconds=age)
         self.new_issues.append({
             "id": f"new{len(self.new_issues)}", "createdAt": sync.iso(created), "state": state,
             "projectItems": {"nodes": [{"project": {"id": "P"}}] if on_board else []}})
@@ -210,6 +210,16 @@ class SyncTest(unittest.TestCase):
         log = self.call(sync.add_pass, {"since": sync.iso(datetime.now(timezone.utc)), "done": {}})
         self.assertEqual({k: c["column"] for k, c in self.github.cards.items()}, {"new0": "Backlog"})
         self.assertNotIn("secret-repo", log)
+
+    def test_issue_made_seconds_ago_is_left_to_the_next_pass(self):
+        self.github.issue(age=5)
+        state = {"since": sync.iso(datetime.now(timezone.utc)), "done": {}}
+        self.call(sync.add_pass, state)
+        self.assertEqual(self.github.writes, [])
+        made = datetime.now(timezone.utc) - timedelta(seconds=90)
+        self.github.new_issues[0]["createdAt"] = sync.iso(made)
+        self.call(sync.add_pass, state)
+        self.assertEqual([c["column"] for c in self.github.cards.values()], ["Backlog"])
 
     def test_dry_run_counts_without_writing(self):
         self.set(DRY_RUN=True)

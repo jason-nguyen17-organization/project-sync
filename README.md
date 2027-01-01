@@ -24,7 +24,8 @@ A status edited on the issue is overwritten by the next pass. An issue closed as
 To Do means "start", so the script never puts a card there. It moves a card
 itself in two cases only:
 
-- A new open issue that is not on the board is added in Backlog.
+- A new open issue that is still not on the board a minute after it was made is
+  added in Backlog. Until then an agent that made it can place the card itself.
 - An issue that is open while its card is in Done for two passes in a row was
   reopened, so the card goes to Backlog.
 

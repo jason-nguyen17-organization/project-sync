@@ -24,7 +24,7 @@ script. Columns: the script changes a card's column in two cases only.
 
   1. An open issue created since the last pass in a repository linked to the
      project (a repository's Projects tab -> Link a project), and not on the
-     board, is added in Backlog. Items removed from a board are not re-added.
+     board a minute after it was made, is added in Backlog. Items removed from a board are not re-added.
   2. An issue that is open while its card is in Done for two passes in a row
      was reopened, so the card goes to Backlog. The first pass only notes
      it: GitHub takes a few seconds to close the issue of a card that has just
@@ -101,6 +101,9 @@ BACKFILL = os.environ.get("BACKFILL", "false") == "true"
 # Look back this far on every pass, skipping items already handled, so an
 # item created while a run was starting or failing is still picked up.
 ADD_OVERLAP_SECONDS = 1800
+# An agent that opens an issue places its card itself a few seconds later. An
+# issue younger than this is left to the next pass, so the two never collide.
+ADD_MIN_AGE_SECONDS = 60
 DRY_RUN = os.environ.get("DRY_RUN", "true").lower() != "false"
 ITERATIONS = int(os.environ.get("ITERATIONS", "1"))
 INTERVAL = int(os.environ.get("INTERVAL", "60"))
@@ -591,6 +594,7 @@ def add_pass(state):
         return
     since = datetime.strptime(state["since"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     window_start = iso(since - timedelta(seconds=ADD_OVERLAP_SECONDS))
+    settled = iso(now - timedelta(seconds=ADD_MIN_AGE_SECONDS))
 
     projects_by_repo = {}
     for number in PROJECTS:
@@ -609,6 +613,8 @@ def add_pass(state):
             contents += repo["pullRequests"]["nodes"]
         for content in contents:
             if content["createdAt"] < window_start or content["id"] in state["done"]:
+                continue
+            if content["createdAt"] > settled:
                 continue
             # One closed before it got a card would only be taken for a reopened one.
             if content["state"] != "OPEN":
