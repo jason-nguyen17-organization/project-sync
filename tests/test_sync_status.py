@@ -14,7 +14,7 @@ spec = importlib.util.spec_from_file_location("sync_status", SCRIPT)
 sync = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sync)
 
-COLUMNS = ["To Do", "In Progress", "Testing", "Chờ bạn", "Done"]
+COLUMNS = ["Backlog", "To Do", "In Progress", "Testing", "Chờ bạn", "Done"]
 STATUSES = ["Draft", "Backlog", "Todo", "In progress", "In review", "Done",
             "Not planned", "Duplicate"]
 LAST_WEEK = {"id": "s1", "title": "Sprint 1", "startDate": "2026-12-28", "duration": 7}
@@ -125,15 +125,15 @@ class SyncTest(unittest.TestCase):
         return self.call(sync.main)
 
     def test_first_sight_copies_every_column(self):
-        expected = {"To Do": "Todo", "In Progress": "In progress", "Testing": "In review",
+        expected = {"Backlog": "Backlog", "To Do": "Todo", "In Progress": "In progress", "Testing": "In review",
                     "Chờ bạn": "Backlog", "Done": "Done"}
         for column in expected:
             self.github.card(column, status="Draft", closed=column == "Done")
         self.github.card("To Do", status=None)
         self.sync()
         cards = list(self.github.cards.values())
-        self.assertEqual({c["column"]: c["status"] for c in cards[:5]}, expected)
-        self.assertEqual(cards[5]["status"], "Todo")
+        self.assertEqual({c["column"]: c["status"] for c in cards[:6]}, expected)
+        self.assertEqual(cards[6]["status"], "Todo")
         self.assertNotIn(sync.SET_BOARD, self.github.writes)
 
     def test_issue_side_edit_is_overwritten(self):
@@ -150,12 +150,12 @@ class SyncTest(unittest.TestCase):
         self.sync()
         self.assertEqual(self.github.writes, [])
 
-    def test_reopened_issue_returns_to_to_do_on_second_pass(self):
+    def test_reopened_issue_waits_in_backlog_on_second_pass(self):
         card = self.github.card("Done", status="In progress", sprint="s1")
         self.sync()
         self.assertEqual(self.github.writes, [])
         self.sync()
-        self.assertEqual(card, {"column": "To Do", "status": "Todo", "closed": False, "sprint": None})
+        self.assertEqual(card, {"column": "Backlog", "status": "Backlog", "closed": False, "sprint": None})
 
     def test_reopened_needs_two_passes_in_a_row(self):
         card = self.github.card("Done", status="In progress")
@@ -177,7 +177,7 @@ class SyncTest(unittest.TestCase):
     def test_sprint_follows_column(self):
         for column, before, after in (
                 ("In Progress", None, "s2"), ("Testing", None, "s2"), ("Chờ bạn", None, "s2"),
-                ("In Progress", "s1", "s1"), ("To Do", "s2", None),
+                ("In Progress", "s1", "s1"), ("To Do", "s2", None), ("Backlog", "s2", None),
                 ("Done", "s1", "s1"), ("Done", None, None)):
             with self.subTest(column=column, before=before):
                 self.github = FakeGitHub()
@@ -190,7 +190,7 @@ class SyncTest(unittest.TestCase):
         cards = [self.github.card(c, closed=c == "Done", sprint="s1") for c in COLUMNS]
         self.call(sync.sprint_pass, {})
         self.assertEqual([s["title"] for s in self.github.sprints], ["Sprint 1", "Sprint 2"])
-        self.assertEqual([c["sprint"] for c in cards], ["s1", "s2", "s2", "s2", "s1"])
+        self.assertEqual([c["sprint"] for c in cards], ["s1", "s1", "s2", "s2", "s2", "s1"])
 
     def test_missing_column_is_reported_and_nothing_is_written(self):
         for missing in COLUMNS:
@@ -208,7 +208,7 @@ class SyncTest(unittest.TestCase):
         self.github.issue(on_board=True)
         self.github.issue(state="CLOSED")
         log = self.call(sync.add_pass, {"since": sync.iso(datetime.now(timezone.utc)), "done": {}})
-        self.assertEqual({k: c["column"] for k, c in self.github.cards.items()}, {"new0": "To Do"})
+        self.assertEqual({k: c["column"] for k, c in self.github.cards.items()}, {"new0": "Backlog"})
         self.assertNotIn("secret-repo", log)
 
     def test_dry_run_counts_without_writing(self):

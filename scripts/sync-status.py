@@ -8,6 +8,7 @@ The board is the source of truth. People and agents move cards on it; the
 issue's repository status is only a copy, so a status edited on the issue is
 overwritten by the next pass:
 
+  Backlog      -> Backlog       (the owner's own list; nobody works on it)
   To Do        -> Todo
   In Progress  -> In progress
   Testing      -> In review
@@ -18,13 +19,14 @@ A card is copied the first time it is seen. An issue closed as "Not planned"
 or "Duplicate" keeps that status while its card is in Done. A card with no
 Status, or in any other column, is left alone, as are archived cards.
 
-Columns: the script changes a card's column in two cases only.
+To Do means "start": only a person or an agent puts a card there, never this
+script. Columns: the script changes a card's column in two cases only.
 
   1. An open issue created since the last pass in a repository linked to the
      project (a repository's Projects tab -> Link a project), and not on the
-     board, is added in To Do. Items removed from a board are not re-added.
+     board, is added in Backlog. Items removed from a board are not re-added.
   2. An issue that is open while its card is in Done for two passes in a row
-     was reopened, so the card goes back to To Do. The first pass only notes
+     was reopened, so the card goes to Backlog. The first pass only notes
      it: GitHub takes a few seconds to close the issue of a card that has just
      reached Done.
 
@@ -33,20 +35,20 @@ is normally about to be moved there by GitHub; only if the card is still
 outside Done on the next pass is the status copied, which reopens the issue.
 
 Sprints: only cards in In Progress, Testing and Chờ bạn belong to a sprint. A
-card there without one gets the sprint running today, a To Do card loses its
-sprint, and a Done card keeps the one it was finished in. On the first run of
-each week (Monday, Vietnam time) the week's sprint is created if it is missing
+card there without one gets the sprint running today, a Backlog or To Do card
+loses its sprint, and a Done card keeps the one it was finished in. On the first
+run of each week (Monday, Vietnam time) the week's sprint is created if missing
 ("Sprint N" -> "Sprint N+1", same length) and the cards in those three columns
 move to it from past sprints. While nothing on the project has changed since
 the start of the previous week, no sprint is created. A project that never had
 a sprint is skipped. Existing sprints keep their IDs, so no card loses its value.
 
 Backfill: with BACKFILL on, the run first adds every open issue of the linked
-repositories that is not on the board yet, archived cards included, in To Do.
+repositories that is not on the board yet, archived cards included, in Backlog.
 Running it again only adds what is still missing, which includes cards people
 removed on purpose.
 
-Checking: each pass starts by checking that every listed project has the five
+Checking: each pass starts by checking that every listed project has the six
 columns above. If one is missing, the pass reports it and writes nothing.
 
 Never touched: comments, any other field, and the options, fields and views of
@@ -105,8 +107,8 @@ INTERVAL = int(os.environ.get("INTERVAL", "60"))
 RETRY_DELAYS = (2, 5, 15)  # seconds before each retry of a failed read
 WRITE_DELAY = 1  # seconds after each write, to stay below GitHub's burst limit
 
-TO_DO, DONE = "To Do", "Done"
-ISSUE_STATUS = {TO_DO: "Todo", "In Progress": "In progress", "Testing": "In review",
+BACKLOG, TO_DO, DONE = "Backlog", "To Do", "Done"
+ISSUE_STATUS = {BACKLOG: "Backlog", TO_DO: "Todo", "In Progress": "In progress", "Testing": "In review",
                 "Chờ bạn": "Backlog", DONE: "Done"}  # board column -> issue status
 SPRINT_COLUMNS = ("In Progress", "Testing", "Chờ bạn")
 KEEP_WHEN_DONE = ("Not planned", "Duplicate")
@@ -403,7 +405,7 @@ def load_project(number):
 def check_pass():
     """Report whether each project has what the other steps need.
 
-    Returns False if any of the five columns is missing; nothing may be written then.
+    Returns False if any of the six columns is missing; nothing may be written then.
     """
     ready = True
     for number in PROJECTS:
@@ -444,7 +446,7 @@ def decide(card, noted, sprint_id):
             if noted != changes["note"]:
                 return changes
             if changes["note"] == "reopened":
-                column = changes["column"] = TO_DO
+                column = changes["column"] = BACKLOG
         target = ISSUE_STATUS[column]
         kept = column == DONE and card["status"] in KEEP_WHEN_DONE
         # Setting a status also reopens the issue, so a closed one needs it regardless.
@@ -452,7 +454,7 @@ def decide(card, noted, sprint_id):
             changes["status"] = target
     if column in SPRINT_COLUMNS and not card["sprint"] and sprint_id:
         changes["sprint"] = sprint_id
-    elif column == TO_DO and card["sprint"]:
+    elif column in (BACKLOG, TO_DO) and card["sprint"]:
         changes["sprint"] = None
     return changes
 
@@ -479,7 +481,7 @@ def sync_pass(snapshot):
         reopened = [card for card, changes in plans if "column" in changes]
         for card in reopened:
             write(SET_BOARD, project=project["id"], item=card["id"],
-                  field=project["field"]["id"], option=options[TO_DO])
+                  field=project["field"]["id"], option=options[BACKLOG])
         statuses, reopens, assigned, cleared = {}, 0, 0, 0
         for card, changes in plans:
             if "status" in changes:
@@ -502,7 +504,7 @@ def sync_pass(snapshot):
         verb = "would change" if DRY_RUN else "changed"
         print(f"project {number}: {len(cards)} card(s) read, {unknown} without a known column")
         print(f"project {number}: {verb} column of {len(reopened)} card(s) "
-              f"(reopened issue, Done -> To Do); {waiting} waiting for a second pass")
+              f"(reopened issue, Done -> Backlog); {waiting} waiting for a second pass")
         print(f"project {number}: {verb} status of {sum(statuses.values())} issue(s) "
               f"({detail}); {reopens} of them reopened")
         print(f"project {number}: {verb} sprint of {assigned + cleared} card(s) "
@@ -540,7 +542,7 @@ def on_board(content, project):
 
 
 def add_card(project, content_id):
-    """Add an issue/PR to a project in To Do; To Do cards have no sprint."""
+    """Add an issue/PR to a project in Backlog, whose cards have no sprint."""
     data = write(ADD_ITEM, project=project["id"], content=content_id)
     if data is None:
         return
@@ -549,7 +551,7 @@ def add_card(project, content_id):
     if not item["fieldValueByName"]:
         options = {o["name"]: o["id"] for o in project["field"]["options"]}
         write(SET_BOARD, project=project["id"], item=item["id"],
-              field=project["field"]["id"], option=options[TO_DO])
+              field=project["field"]["id"], option=options[BACKLOG])
 
 
 def backfill_pass():

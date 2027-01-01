@@ -11,6 +11,7 @@ issue, including cards it has never seen before:
 
 | Board column | Issue status |
 |---|---|
+| Backlog (the owner's own list; nobody works on it) | Backlog |
 | To Do | Todo |
 | In Progress | In progress |
 | Testing | In review |
@@ -20,20 +21,21 @@ issue, including cards it has never seen before:
 A status edited on the issue is overwritten by the next pass. An issue closed as
 "Not planned" or "Duplicate" keeps that status while its card is in Done.
 
-The script moves a card itself in two cases only:
+To Do means "start", so the script never puts a card there. It moves a card
+itself in two cases only:
 
-- A new open issue that is not on the board is added in To Do.
+- A new open issue that is not on the board is added in Backlog.
 - An issue that is open while its card is in Done for two passes in a row was
-  reopened, so the card goes back to To Do.
+  reopened, so the card goes to Backlog.
 
 Moving a card out of Done reopens its closed issue, also after two passes.
 
 Sprints belong to cards in In Progress, Testing and Chờ bạn. A card there without
-a sprint gets the current one, a To Do card loses its sprint, and a Done card
+a sprint gets the current one, a Backlog or To Do card loses its sprint, and a Done card
 keeps the sprint it was finished in. On Monday (Vietnam time) the cards in those
 three columns move to the new sprint.
 
-If one of the five columns is missing or renamed, the run reports it and writes
+If one of the six columns is missing or renamed, the run reports it and writes
 nothing. Comments and all other fields are never touched.
 
 ## Running it
