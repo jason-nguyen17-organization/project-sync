@@ -1,7 +1,7 @@
 # project-sync
 
-A scheduled GitHub Actions workflow that keeps organization project 2 and its
-issues in step. The board is the source of truth: move the card, not the issue
+A scheduled GitHub Actions workflow that keeps organization projects 2 and 5
+and their issues in step, each by the same rules. The board is the source of truth: move the card, not the issue
 status.
 
 ## What it does

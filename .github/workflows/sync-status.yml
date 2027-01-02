@@ -66,7 +66,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.ADD_TO_PROJECT_PAT }}
           ORG: jason-nguyen17-organization
-          PROJECTS: "2"
+          PROJECTS: "2 5"
           ITERATIONS: ${{ inputs.iterations || '5' }}
           INTERVAL: "60"
           ADD_PULL_REQUESTS: "false"
