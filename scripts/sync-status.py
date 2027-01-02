@@ -14,19 +14,22 @@ overwritten by the next pass:
   Testing      -> In review
   Chờ bạn      -> Backlog       (waiting for the project owner)
   Done         -> Done
+  Deployed     -> Done          (finished and on the live server)
 
 A card is copied the first time it is seen. An issue closed as "Not planned"
-or "Duplicate" keeps that status while its card is in Done. A card with no
+or "Duplicate" keeps that status while its card is in Done or Deployed. A card with no
 Status, or in any other column, is left alone, as are archived cards.
 
 To Do means "start": only a person or an agent puts a card there, never this
-script. Columns: the script changes a card's column in two cases only.
+script. Columns: the script changes a card's column in these two cases, and
+puts a card back in Deployed as described below.
 
   1. An open issue created since the last pass in a repository linked to the
      project (a repository's Projects tab -> Link a project), and not on the
      board a minute after it was made, is added in Backlog. Items removed from a board are not re-added.
   2. An issue that is open while its card is in Done for two passes in a row
-     was reopened, so the card goes to Backlog. The first pass only notes
+     was reopened, so the card goes to Backlog. The same holds for a card that
+     stood in Deployed with a closed issue. The first pass only notes
      it: GitHub takes a few seconds to close the issue of a card that has just
      reached Done.
 
@@ -34,9 +37,13 @@ The reverse case waits the same way. A closed issue whose card is not in Done
 is normally about to be moved there by GitHub; only if the card is still
 outside Done on the next pass is the status copied, which reopens the issue.
 
+An open issue whose card is moved straight to Deployed is closed. GitHub then
+puts the card in Done, as it does for every issue that closes, so the next pass
+puts it back in Deployed.
+
 Sprints: only cards in In Progress, Testing and Chờ bạn belong to a sprint. A
 card there without one gets the sprint running today, a Backlog or To Do card
-loses its sprint, and a Done card keeps the one it was finished in. On the first
+loses its sprint, and a Done or Deployed card keeps the one it was finished in. On the first
 run of each week (Monday, Vietnam time) the week's sprint is created if missing
 ("Sprint N" -> "Sprint N+1", same length) and the cards in those three columns
 move to it from past sprints. While nothing on the project has changed since
@@ -48,7 +55,7 @@ repositories that is not on the board yet, archived cards included, in Backlog.
 Running it again only adds what is still missing, which includes cards people
 removed on purpose.
 
-Checking: each pass starts by checking that every listed project has the six
+Checking: each pass starts by checking that every listed project has the seven
 columns above. If one is missing, the pass reports it and writes nothing.
 
 Never touched: comments, any other field, and the options, fields and views of
@@ -110,10 +117,11 @@ INTERVAL = int(os.environ.get("INTERVAL", "60"))
 RETRY_DELAYS = (2, 5, 15)  # seconds before each retry of a failed read
 WRITE_DELAY = 1  # seconds after each write, to stay below GitHub's burst limit
 
-BACKLOG, TO_DO, DONE = "Backlog", "To Do", "Done"
+BACKLOG, TO_DO, DONE, DEPLOYED = "Backlog", "To Do", "Done", "Deployed"
 ISSUE_STATUS = {BACKLOG: "Backlog", TO_DO: "Todo", "In Progress": "In progress", "Testing": "In review",
-                "Chờ bạn": "Backlog", DONE: "Done"}  # board column -> issue status
+                "Chờ bạn": "Backlog", DONE: "Done", DEPLOYED: "Done"}  # board column -> issue status
 SPRINT_COLUMNS = ("In Progress", "Testing", "Chờ bạn")
+FINISHED = (DONE, DEPLOYED)  # columns of a closed issue
 KEEP_WHEN_DONE = ("Not planned", "Duplicate")
 
 ITEMS_QUERY = """
@@ -408,7 +416,7 @@ def load_project(number):
 def check_pass():
     """Report whether each project has what the other steps need.
 
-    Returns False if any of the six columns is missing; nothing may be written then.
+    Returns False if any of the seven columns is missing; nothing may be written then.
     """
     ready = True
     for number in PROJECTS:
@@ -437,21 +445,28 @@ def decide(card, noted, sprint_id):
     """Return the changes a card needs: any of "column", "status" and "sprint".
 
     `noted` is what the previous pass noted about the card. "note" in the result
-    means the card and its issue disagree about being done; the first time that
-    is seen nothing else changes, since GitHub may be about to settle it.
+    is kept for the next pass. "closed" and "reopened" mean the card and its
+    issue disagree about being done; the first time that is seen nothing else
+    changes, since GitHub may be about to settle it.
     """
     column, changes = card["column"], {}
     if column not in ISSUE_STATUS:
         return changes
     if card["issue"]:
-        if card["closed"] != (column == DONE):
+        if column == DEPLOYED and not card["closed"] and noted not in ("deployed", "reopened"):
+            return {"note": "deploying", "status": ISSUE_STATUS[DEPLOYED]}  # moved here while open
+        if column == DONE and card["closed"] and noted == "deploying":
+            return {"note": "deployed", "column": DEPLOYED}  # closing the issue moved the card
+        if column == DEPLOYED and card["closed"]:
+            changes["note"] = "deployed"  # tells a reopened issue from a card that has just arrived
+        if card["closed"] != (column in FINISHED):
             changes["note"] = "closed" if card["closed"] else "reopened"
             if noted != changes["note"]:
                 return changes
             if changes["note"] == "reopened":
                 column = changes["column"] = BACKLOG
         target = ISSUE_STATUS[column]
-        kept = column == DONE and card["status"] in KEEP_WHEN_DONE
+        kept = column in FINISHED and card["status"] in KEEP_WHEN_DONE
         # Setting a status also reopens the issue, so a closed one needs it regardless.
         if (card["status"] != target and not kept) or changes.get("note") == "closed":
             changes["status"] = target
@@ -481,10 +496,11 @@ def sync_pass(snapshot):
 
         # Columns first: the board is the source of truth, so leave as little
         # time as possible for someone to move a card after it was read.
-        reopened = [card for card, changes in plans if "column" in changes]
-        for card in reopened:
+        moved = [(card, changes["column"]) for card, changes in plans if "column" in changes]
+        for card, column in moved:
             write(SET_BOARD, project=project["id"], item=card["id"],
-                  field=project["field"]["id"], option=options[BACKLOG])
+                  field=project["field"]["id"], option=options[column])
+        reopened = [card for card, column in moved if column == BACKLOG]
         statuses, reopens, assigned, cleared = {}, 0, 0, 0
         for card, changes in plans:
             if "status" in changes:
@@ -501,13 +517,15 @@ def sync_pass(snapshot):
                 write(CLEAR_ITEM_FIELD, project=project["id"], item=card["id"],
                       field=sprint_field["id"])
 
-        waiting = sum("note" in changes and len(changes) == 1 for _, changes in plans)
+        waiting = sum(changes.get("note") in ("closed", "reopened") and len(changes) == 1
+                      for _, changes in plans)
         unknown = sum(card["column"] not in ISSUE_STATUS for card in cards)
         detail = ", ".join(f"{name} {n}" for name, n in sorted(statuses.items())) or "none"
         verb = "would change" if DRY_RUN else "changed"
         print(f"project {number}: {len(cards)} card(s) read, {unknown} without a known column")
         print(f"project {number}: {verb} column of {len(reopened)} card(s) "
-              f"(reopened issue, Done -> Backlog); {waiting} waiting for a second pass")
+              f"(reopened issue, Done or Deployed -> Backlog), {len(moved) - len(reopened)} put back in Deployed; "
+              f"{waiting} waiting for a second pass")
         print(f"project {number}: {verb} status of {sum(statuses.values())} issue(s) "
               f"({detail}); {reopens} of them reopened")
         print(f"project {number}: {verb} sprint of {assigned + cleared} card(s) "
